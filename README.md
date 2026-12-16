@@ -1,53 +1,61 @@
-# 单 MINE 与双策略交替优化 · v1.0
+# v2.0 · 单 MINE 与两个神经网络策略
 
-复现孔毅文《不经意传输相关问题的研究》式（4.80）、（4.82）给出的两个离散无记忆信道，联合选择输入分布和二元辅助信道，优化式（4.49）。目标为有效分支互信息减去类擦除分支互信息，输出单位为 bit。
-
-![两组实验的目标与估计误差](results/convergence.png)
-
-## 本次运行
-
-| 信道 | 有效分支概率 | 测试 MINE 差值 | 真实差值 | 全局最优数值区间 | 距上界至多 | 达标初值 |
-| --- | ---: | ---: | ---: | --- | ---: | ---: |
-| V1 | 0.8 | 0.470839 | 0.473091350 | [0.473091623, 0.473091630] | 2.80e-7 | 100/100 |
-| V2 | 0.5 | 0.243867 | 0.243216237 | [0.243219474, 0.243219481] | 3.25e-6 | 73/100 |
-
-达标按真实差值距上界至多 0.0001 bit 判断。两个实验均由独立验证集选中第 0 个初值（均匀输入）。另外 99 个初值来自 Dirichlet(1,…,1)。每组初值共享同一组样本和估计器，因此达标数反映对初始化的敏感性。V2 最差初值的真实差值约 0.152970 bit，存在局部收敛。500 轮时，两个入选解与第 490 轮相比各坐标最大变化均为 0。
-
-| 信道 | P_X | W(z_g 给定各 y)，另一列逐项取补 | 真实 I_g | 真实 I_e | I(X;Z) |
-| --- | --- | --- | ---: | ---: | ---: |
-| V1 | (0.525830, 0.474170) | (1, 0, 1) | 0.47309135 | 0 | 0 |
-| V2 | (0, 0.502999, 0.497001) | (0.742153, 0, 1, 0.740803, 0, 0.305096) | 0.33830381 | 0.09508757 | 1.20e-16 |
-
-对所有初值的每轮计算全输入约束残差，最大值分别为 2.22e-16 和 4.44e-16。由真实联合分布直接计算 I(X;Z)。数字采用双精度，显示表格有舍入。V1 的测试擦除分支 DV 估计约为 -1.69e-6 bit，保留原始估计。有限样本下分支差值可以超出理论上界。论文表 4.1 给出的 0.0751 和 0.3604 与所列矩阵、固定分支概率及全输入约束下的直接复算不一致。本实现独立计算参照值。
-
-## 运行
-
-使用 Python 3.10 及以上版本。在仓库根目录执行以下命令。实验在 CPU 上运行。
+使用 Python 3.10+。在服务器上进入本目录，先按服务器驱动选择合适的 PyTorch 构建。已有兼容 PyTorch 的环境可直接执行以下命令。
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
 python -m pip install -r requirements.txt
-python experiment.py
-python plot.py
+python -m unittest -v
+python experiment.py --device auto --out results/seed42 --seed 42
+python plot.py --out results/seed42
 ```
 
-默认运行环境实测为 Python 3.13.9、PyTorch 2.15.0、NumPy 2.3.5、SciPy 1.16.3、Matplotlib 3.10.6。使用其他随机种子时可指定独立结果目录。
+自动选择顺序为 CUDA、MPS、CPU。指定 GPU 可用 `CUDA_VISIBLE_DEVICES=0 python experiment.py --device cuda --channel V2 --out results/v2_42`。默认依次运行 V1、V2，V2 的种子为基础种子加一，单独运行也相同。每次使用新的空目录，避免覆盖历史结果。可用 `python experiment.py --help` 查看参数。
+
+## 训练
+
+- `model.py` 定义两个固定信道与三个独立的两隐藏层 SiLU 网络，宽度默认 64。输入网络给每个符号的 one-hot 向量打分，softmax 得到 P_X。辅助网络给每个可行顶点打分，softmax 混合得到 W 的有效分支列，另一列取补。每个顶点均满足 V W(g) = P_Z(g) 1，混合后也满足。V1、V2 固定有效分支概率分别为 0.8、0.5。有限 logits 下边界最优策略一般只能逼近。
+- 采样 X ~ P_X、Y ~ V(·|X)。单个 MINE 网络输入拼接的 x、y 独热向量，最大化 mean T(X,Y) − log mean exp T(X′,Y)，其中 X′ 从当前 P_X 独立抽取。每批仅对不同符号对前向计算一次，按样本索引取值。网络参数跨轮保留。小批量对数带来有限样本偏差。
+- 第 0 轮预训练 MINE 300 批。之后每次用新批次对两策略联合更新一次，再用更新后的分布训练 MINE 5 批。默认 3000 次策略更新，每批 4096。Adam 学习率由 --mine-lr、--x-lr、--w-lr 分别控制。
+- 固定当前 MINE 和输入分布计算 d(x,y) = T(x,y) − log Σᵤ P_X(u) exp T(u,y)。令 r = d(x,y) [W(g|y)/P_Z(g) − W(e|y)/P_Z(e)]。输入策略采用 REINFORCE，基线为同批其余样本的平均奖励。辅助策略对 r 中的 W 直接求导，相当于对二元 Z 的策略梯度求条件期望。两者均停止对 d 求导。理想密度下，输入梯度中被忽略的归一化导数因可行约束抵消。近似 MINE 下属于近似策略梯度，不能保证全局收敛。
+- 已知 V 用于采样、构造可行域及评估。顶点枚举仅适合当前小信道。全局界和真实目标不参与策略梯度、选模或停止判断。训练采用 float32，核验时转为 float64。
+
+## 输出
+
+默认每 25 步使用新抽取的 65536 个样本估计差值。建议使用多个 --seed 分别运行，检查对初始化和采样的敏感性。
+
+- V1_trace.csv、V2_trace.csv 记录 MINE 估计、真实分支互信息、差值、I_XZ、最大约束残差 residual、距数值上界的 gap_upper 和策略坐标。互信息单位为 bit。残差超过 2e-6 时停止并报错。
+- summary.json 保存配置、信道、最终指标及 bounds.py 独立计算的全局数值区间。该区间基于双精度分支定界。
+- V1.pt、V2.pt 为最终模型 state_dict，包含三个网络和固定缓冲区，不含优化器状态。
+- plot.py 无需图形界面，读取对应输出目录生成 convergence.png。估计差可能超过上界，应以真实差值核验最优性。
+
+## 版本与后续开发
+
+| 版本 | 内容 |
+| --- | --- |
+| [v1.0](https://github.com/lcr20010212/Discrete_Mutal_Information_MINE_RL/tree/v1.0) | 离散参数表、投影更新及两组基准实验结果 |
+| [v2.0](https://github.com/lcr20010212/Discrete_Mutal_Information_MINE_RL/tree/v2.0) | MLP 估计器、双神经网络策略、在线采样及测试代码 |
+
+[比较两个版本](https://github.com/lcr20010212/Discrete_Mutal_Information_MINE_RL/compare/v1.0...v2.0)。main 用于维护最新代码，已发布标签保持不变。旧版实验结果保存在 v1.0 标签中。新版运行时请将输出放在 results/ 下，该目录已被 Git 忽略。
+
+在服务器上固定使用本版代码运行实验：
 
 ```bash
-python experiment.py --seed 42 --starts 100 --steps 500 --samples 1000000 --out results42
-python plot.py --out results42
+git clone --branch v2.0 https://github.com/lcr20010212/Discrete_Mutal_Information_MINE_RL.git mine-v2
+cd mine-v2
 ```
 
-- [实验配置和完整精度结果](results/summary.json) 包含信道矩阵、策略、最优值区间、可行见证和约束残差。
-- [V1 逐轮数据](results/V1_trace.csv) 和 [V2 逐轮数据](results/V2_trace.csv) 同时记录估计值、真值、两个分支、泄露、约束残差和策略坐标。第 0 行为更新前。
-- [V1 全部初值](results/V1_starts.csv) 和 [V2 全部初值](results/V2_starts.csv) 记录每个初值的最终结果。验证集负责选择，测试集用于绘图。图中第 10 轮后采用对数刻度。
+后续修改可在本地开发目录从 main 创建分支。以下以调整奖励函数为例：
 
-## 实现与验证
+```bash
+git switch main
+git pull --ff-only
+git switch -c feature/reward
+# 修改代码后，运行测试并检查差异
+python -m unittest -v
+git diff
+git add -p
+git commit -m "Adjust policy reward"
+git push -u origin feature/reward
+```
 
-1. 每个信道使用一个 PyTorch 饱和 MINE，参数矩阵等价于联合 one-hot 特征的线性层。按输入分层，每个输入在训练、策略更新、验证、测试四个独立集合中各有 100 万次抽样，使用多项分布计数压缩。以均匀输入训练全批量 DV 目标，使用自动微分和 L-BFGS。训练完成后固定得分，每轮对当前输入重新归一化。
-2. 令 T 为参考得分。按每个 y 计算 T(x,y) − log Σᵤ P_X(u) exp T(u,y)。将此得分乘以 W(g|y)/P_Z(g) − W(e|y)/P_Z(e)，用更新集分层平均估计动作回报。先更新 W，再投影更新 P_X。两组 V 均严格正，因此使用完整概率单纯形。W 与 P_X 的固定步长分别为 0.8 和 0.2，训练采用 nat。每轮投影在已知 V 下要求所有输入均满足 Σᵧ V(y|x)W(g|y)=P_Z(g)。两个互补列的联合欧氏投影等价于第一列沿梯度差的一半更新后投影。投影器枚举独立活跃约束，适合这两个小规模信道。
-3. 真实互信息独立按分支信道 V_z(y|x)=V(y|x)W(z|y)/P_Z(z) 计算。已知 V 用于样本生成、可行投影和独立核验。真实互信息和最优区间均不参与训练、更新或选解。本实验使用固定样本与固定步长，考察数值收敛。
-4. [独立分支定界](bounds.py) 利用目标对 W 的线性，枚举可行多面体全部顶点（V1 有 2 个、V2 有 16 个）。对每个顶点在输入单纯形上最长边二分。固定 W 时两项互信息均为输入分布的凹函数。用有效分支在子单纯形重心的切平面作上界，用擦除分支在顶点的仿射插值作下界。两者相减为仿射函数，最大值在某个顶点取得。切平面在顶点高于真实有效互信息的量恰为该顶点输出分布相对重心输出分布的 KL 散度。用已评价的最大可行值作下界，直到全局间隙小于 1e-8 bit。区间基于双精度数值计算，未做严格区间算术认证。
-
-方法参考 [Belghazi 等，MINE](https://proceedings.mlr.press/v80/belghazi18a.html) 和 [Tsur 等，离散输入有向信息优化](https://arxiv.org/abs/2301.00621)。
+通过 Pull Request 合并回 main。需要复现实验时记录 git rev-parse HEAD、运行参数及随机种子。
