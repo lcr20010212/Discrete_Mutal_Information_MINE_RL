@@ -6,9 +6,9 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from scipy.special import rel_entr
+from scipy.special import rel_entr, logsumexp
 
-from bounds import LN2, global_bound
+from bounds import LN2, global_bound, mutual_information
 from model import CHANNELS, JointModel
 
 
@@ -45,7 +45,11 @@ def evaluate(model, channel, batch, bound):
         return rel_entr(joint, independent).sum() / LN2
 
     ig, ie = branch(w), branch(1 - w)
-    return dict(mine_g=mg, mine_e=me, mine=mg-me, true_g=ig, true_e=ie,
+    # Population DV on the known channel is diagnostic only, with no extra RNG draws.
+    score = model.scores().cpu().double().numpy()
+    joint = q[:, None] * channel
+    dv = ((joint * score).sum() - logsumexp(score, b=q[:, None] * (q @ channel))) / LN2
+    return dict(dv_eval=dv, true_xy=mutual_information(q, channel), mine_g=mg, mine_e=me, mine=mg-me, true_g=ig, true_e=ie,
                 true=ig-ie, I_XZ=max(0., leakage), residual=residual,
                 gap_upper=bound['upper_bit'] - (ig-ie),
                 **{f'PX_{i}': v for i, v in enumerate(q)},
@@ -61,21 +65,41 @@ def train(name, args, seed, device):
                                {'params': model.aux_net.parameters(), 'lr': args.w_lr}])
     bound = global_bound(channel, p)
     path = args.out / f'{name}_trace.csv'
-    with path.open('w', newline='') as stream:
+    mine_path = args.out / f'{name}_mine.csv'
+    with path.open('w', newline='') as stream, mine_path.open('w', newline='') as log:
+        history = csv.writer(log, lineterminator='\n')
+        history.writerow(['update', 'step', 'loss_nat', 'dv_batch_bit'])
+        pending = []
+        total = 0
+        last_plot = 0
         for step in range(args.steps + 1):
             px, good = model.policies()
             rounds = args.warmup if step == 0 else args.critic_steps
             for _ in range(rounds):
-                update(model.critic_loss(px.detach(), args.batch), critic, model.mine.parameters())
+                loss = model.critic_loss(px.detach(), args.batch)
+                update(loss, critic, model.mine.parameters())
+                pending.append(loss.detach())
+            # Transfer one block per evaluation rather than synchronizing CUDA each update.
             if step % args.eval_every == 0 or step == args.steps:
-                row = dict(step=step, **evaluate(model, channel, args.eval_batch, bound))
+                for value in torch.stack(pending).cpu().tolist():
+                    total += 1
+                    policy_step = max(0, (total - args.warmup + args.critic_steps - 1)
+                                      // args.critic_steps)
+                    history.writerow([total, policy_step, value, -value / LN2])
+                log.flush()
+                pending.clear()
+                row = dict(step=step, update=total, **evaluate(model, channel, args.eval_batch, bound))
                 if step == 0:
                     writer = csv.DictWriter(stream, fieldnames=list(row), lineterminator='\n')
                     writer.writeheader()
                 writer.writerow(row)
                 stream.flush()
+                if args.plot_every and (step in (0, args.steps) or step-last_plot >= args.plot_every):
+                    from plot import dashboard
+                    dashboard(args.out, name, bound['upper_bit'], args.warmup)
+                    last_plot = step
                 print(f"{name} step={step} estimate={row['mine']:.6f} "
-                      f"true={row['true']:.6f} I(X;Z)={row['I_XZ']:.2e}", flush=True)
+                      f"true={row['true']:.6f} gap={row['gap_upper']:.2e} I(X;Z)={row['I_XZ']:.2e}", flush=True)
             if step < args.steps:
                 lx, lw = model.policy_losses(px, good, args.batch)
                 update(lx + lw, actors, list(model.input_net.parameters()) +
@@ -95,13 +119,15 @@ def main():
     parser.add_argument('--critic-steps', type=int, default=5)
     parser.add_argument('--width', type=int, default=64)
     parser.add_argument('--batch', type=int, default=4096)
+    parser.add_argument('--plot-every', type=int, default=250,
+                        help='Refresh dashboard at evaluation points after N steps (0 disables plots)')
     parser.add_argument('--eval-every', type=int, default=25)
     parser.add_argument('--eval-batch', type=int, default=65536)
     parser.add_argument('--mine-lr', type=float, default=.001)
     parser.add_argument('--x-lr', type=float, default=.0003)
     parser.add_argument('--w-lr', type=float, default=.001)
     args = parser.parse_args()
-    if min(args.steps, args.warmup, args.critic_steps, args.width, args.batch-1,
+    if args.plot_every < 0 or min(args.steps, args.warmup, args.critic_steps, args.width, args.batch-1,
            args.eval_every, args.eval_batch, args.mine_lr, args.x_lr, args.w_lr) <= 0:
         parser.error("Positive counts and learning rates required, batch >= 2")
     device = args.device
@@ -119,6 +145,10 @@ def main():
         if args.channel in ('both', name):
             result[name] = train(name, args, args.seed+i, device)
             (args.out / 'summary.json').write_text(json.dumps(result, indent=2, allow_nan=False))
+
+    if args.plot_every:
+        from plot import plot
+        plot(args.out, refresh=False)
 
 
 if __name__ == '__main__':

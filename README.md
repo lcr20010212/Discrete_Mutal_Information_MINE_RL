@@ -1,4 +1,4 @@
-# v2.0 · 单 MINE 与两个神经网络策略
+# v2.1 · 单 MINE 与两个神经网络策略
 
 使用 Python 3.10+。在服务器上进入本目录，先按服务器驱动选择合适的 PyTorch 构建。已有兼容 PyTorch 的环境可直接执行以下命令。
 
@@ -6,10 +6,22 @@
 python -m pip install -r requirements.txt
 python -m unittest -v
 python experiment.py --device auto --out results/seed42 --seed 42
-python plot.py --out results/seed42
 ```
 
 自动选择顺序为 CUDA、MPS、CPU。指定 GPU 可用 `CUDA_VISIBLE_DEVICES=0 python experiment.py --device cuda --channel V2 --out results/v2_42`。默认依次运行 V1、V2，V2 的种子为基础种子加一，单独运行也相同。每次使用新的空目录，避免覆盖历史结果。可用 `python experiment.py --help` 查看参数。
+
+## 训练时看图
+
+默认在预训练结束、此后每隔 250 个策略步的下一个评估点以及最后一步自动刷新 V1_dashboard.png 或 V2_dashboard.png。两个信道依次训练。通过远程文件浏览器打开对应图片，刷新预览即可看到最新快照。训练全部完成后自动生成 convergence.png。无需桌面环境。
+
+- 左上图显示 MINE 的训练过程。浅色线是每批更新前的 DV 得分，橙线为最近 50 批均值，紫色底纹标记预训练。蓝线是真实 I(X;Y)，绿线是用已知分布精确计算的当前网络 DV 目标。两线在评估点越接近，表明网络越能跟上变化的输入分布。单批得分可因采样误差超过真实值。
+- 右上图对比条件互信息差的 MINE 估计、真实差值与全局数值上界。只有左上横轴使用 MINE 更新次数，其余三张图按策略步数绘制。
+- 左下图蓝线为上界减真实差值，橙线为估计绝对误差。蓝线在多次评估中稳定低于 0.0001 bit 表明接近数值最优。水平参考线仅用于观察，不触发提前停止。真实差值趋稳但蓝线仍高，可能存在局部收敛。
+- 右下图显示 I(X;Z) 与条件概率最大残差。红线只对应残差阈值。下排纵轴采用对称对数刻度，零附近为线性。
+
+使用 --plot-every 25 --eval-every 25 可在每次评估后绘图。频繁渲染会增加耗时，--plot-every 0 可关闭自动绘图并保留 CSV。训练完成后运行 `python plot.py --out results/seed42` 可重绘。v2.0 的完整结果目录仍能生成 convergence.png，旧日志没有逐批得分，无法还原新四联图。
+
+V1_mine.csv、V2_mine.csv 逐批记录 update、所属策略步 step、loss_nat 和 dv_batch_bit（负损失除以 ln 2），每次评估时写入磁盘。对应 trace 文件新增 update、dv_eval、true_xy。所有新增精确指标只用于核验，不参与求梯度或选解。
 
 ## 训练
 
@@ -34,13 +46,14 @@ python plot.py --out results/seed42
 | --- | --- |
 | [v1.0](https://github.com/lcr20010212/Discrete_Mutal_Information_MINE_RL/tree/v1.0) | 离散参数表、投影更新及两组基准实验结果 |
 | [v2.0](https://github.com/lcr20010212/Discrete_Mutal_Information_MINE_RL/tree/v2.0) | MLP 估计器、双神经网络策略、在线采样及测试代码 |
+| [v2.1](https://github.com/lcr20010212/Discrete_Mutal_Information_MINE_RL/tree/v2.1) | MINE 训练记录、自动刷新四联图与收敛对照 |
 
-[比较两个版本](https://github.com/lcr20010212/Discrete_Mutal_Information_MINE_RL/compare/v1.0...v2.0)。main 用于维护最新代码，已发布标签保持不变。旧版实验结果保存在 v1.0 标签中。新版运行时请将输出放在 results/ 下，该目录已被 Git 忽略。
+[比较两个版本](https://github.com/lcr20010212/Discrete_Mutal_Information_MINE_RL/compare/v2.0...v2.1)。main 用于维护最新代码，已发布标签保持不变。旧版实验结果保存在 v1.0 标签中。新版运行时请将输出放在 results/ 下，该目录已被 Git 忽略。
 
 在服务器上固定使用本版代码运行实验：
 
 ```bash
-git clone --branch v2.0 https://github.com/lcr20010212/Discrete_Mutal_Information_MINE_RL.git mine-v2
+git clone --branch v2.1 https://github.com/lcr20010212/Discrete_Mutal_Information_MINE_RL.git mine-v2
 cd mine-v2
 ```
 
