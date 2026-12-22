@@ -1,15 +1,15 @@
-"""Two independent BSC uses. Enumerate input supports and train both policies."""
+"""Two-use BSC with autonomous policies and a frozen reference MINE."""
 import argparse
 import csv
-from itertools import combinations
 import json
 from pathlib import Path
 
 import numpy as np
 import torch
-from scipy.special import xlogy
+from scipy.special import xlogy, rel_entr
+from policy import Agent, METHOD
 
-from experiment import evaluate, update
+from experiment import update
 from model import JointModel
 
 LABELS = ('00', '01', '10', '11')
@@ -30,116 +30,105 @@ def channel(p):
     return v, g, float(reference)
 
 
-def classify(row, reference, tol, gap_tol):
-    q = np.array([row['PX_'+x] for x in LABELS])
-    w = np.array([row['Wg_'+x] for x in LABELS])
-    def distance(target):
-        return max(abs(q-target/2).max(), abs(w-target).max())
-    delta = row['true']-reference
-    if delta > gap_tol:
-        return 'above reference'
-    if abs(delta) > gap_tol:
-        return 'below reference'
-    if distance(REF) <= tol:
-        return 'reference fit'
-    if distance(1-REF) <= tol:
-        return 'symmetric fit'
-    return 'similar objective'
 
 
-def snapshot(net, v, ids, batch, step, reference):
-    data = evaluate(net, v[list(ids)], batch, None)
-    q = np.zeros(4)
-    for i, j in enumerate(ids):
-        q[j] = data.pop(f'PX_{i}')
-    w = np.array([data.pop(f'W_good_{j}') for j in range(4)])
-    return dict(step=step, **data, delta_bit=data['true']-reference,
-                **{'PX_'+s: a for s,a in zip(LABELS,q)},
-                **{'Wg_'+s: a for s,a in zip(LABELS,w)},
-                **{'We_'+s: 1-a for s,a in zip(LABELS,w)})
+def estimate(t, q, w, v, samples):
+    """Stratified Monte Carlo; keep derivatives through q, W and both marginals."""
+    weighted = q[:, None] * samples
+    density = t - ((q[:, None] * t.exp()).sum(0)).log()
+    def branch(col):
+        conditional = v @ col
+        mass = q @ conditional
+        correction = (conditional / mass).log()
+        return (weighted * col * (density - correction[:, None])).sum() / mass
+    return (branch(w) - branch(1-w)) / np.log(2)
 
 
-def train(args, ids, seed, folder, v, g, reference):
-    torch.manual_seed(seed)
-    net = JointModel(v[list(ids)], g, args.width).to(args.device)
+def metrics(q, w, v, g, ref):
+    q = q / q.sum()
+    w = np.clip(w, 0, 1)
+    def branch(col):
+        j = q[:,None] * v * col
+        j /= j.sum()
+        return rel_entr(j, j.sum(0)*j.sum(1)[:,None]).sum()/np.log(2)
+    z = v @ np.stack([w, 1-w], axis=1)
+    leak = (q @ rel_entr(z, q @ z)).sum()/np.log(2)
+    true = branch(w)-branch(1-w)
+    return dict(true=true, delta=true-ref, I_XZ=max(leak,0.), P_good=q @ z[:,0],
+                constraint=q @ ((z[:,0]-g)**2),
+                **{'PX_'+s:x for s,x in zip(LABELS,q)},
+                **{'Wg_'+s:x for s,x in zip(LABELS,w)},
+                **{'We_'+s:1-x for s,x in zip(LABELS,w)})
+
+
+def run(args):
+    v,g,ref = channel(args.p)
+    torch.manual_seed(args.seed)
+    torch.set_num_threads(1)
+    net = JointModel(v,g,args.width).to(args.device)
+    agent = Agent(v,g,args).to(args.device)
+    actor = torch.optim.Adam(agent.groups(args))
     critic = torch.optim.Adam(net.mine.parameters(), lr=args.mine_lr)
-    actors = torch.optim.Adam([dict(params=net.input_net.parameters(), lr=args.x_lr),
-                               dict(params=net.aux_net.parameters(), lr=args.w_lr)])
-    params = [*net.input_net.parameters(), *net.aux_net.parameters()]
-    best = None
-    folder.mkdir()
-    with (folder/'trace.csv').open('w',newline='') as stream:
+    uniform = net.symbols[0].new_full((4,),.25)
+    for _ in range(args.warmup):
+        update(net.critic_loss(uniform,args.batch),critic,net.mine.parameters())
+    t = net.scores().detach()
+    t = t - t.max(0).values
+    def sample(n):
+        draws = torch.multinomial(net.channel, max(1,n//4), replacement=True)
+        return (draws[:,:,None] == torch.arange(4,device=args.device)).float().mean(1)
+    rows = []
+    with (args.out/'trace.csv').open('w',newline='') as stream:
         for step in range(args.steps+1):
-            px, good = net.policies()
-            for _ in range(args.critic_steps if step else args.warmup):
-                loss = net.critic_loss(px.detach(), args.batch)
-                update(loss, critic, net.mine.parameters())
             if step % args.eval_every == 0 or step == args.steps:
-                row = snapshot(net, v, ids, args.eval_batch, step, reference)
-                row['status'] = classify(row, reference, args.prob_tol, args.gap_tol)
-                if step == 0:
-                    writer = csv.DictWriter(stream, fieldnames=list(row), lineterminator='\n')
+                with torch.no_grad():
+                    q,w,_ = agent(False)
+                    mine = estimate(t,q,w,net.channel,sample(args.eval_batch)).item()
+                    row = dict(step=step,mine=mine,**metrics(q.cpu().double().numpy(),
+                               w.cpu().double().numpy(),v,g,ref),**agent.diagnostics())
+                if not np.isfinite(list(row.values())).all():
+                    raise ArithmeticError('Nonfinite evaluation')
+                if not rows:
+                    writer = csv.DictWriter(stream,fieldnames=list(row),lineterminator='\n')
                     writer.writeheader()
+                rows.append(row)
                 writer.writerow(row)
                 stream.flush()
-                if best is None or row['true'] > best['true']:
-                    best = row
-            if step < args.steps:
-                lx, lw = net.policy_losses(px, good, args.batch)
-                update(lx+lw, actors, params)
-    torch.save(net.state_dict(),folder/'last.pt')
-    return dict(support=folder.name, seed=seed, best_observed=best, final=row)
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--p',type=float,default=.1,help='independent bit flip probability')
-    parser.add_argument('--out', type=Path, default=Path('results/bsc'))
-    parser.add_argument('--device', choices=['auto','cpu','cuda','mps'],default='auto')
-    parser.add_argument('--seed',type=int,default=42)
-    parser.add_argument('--steps',type=int,default=1500)
-    parser.add_argument('--width',type=int,default=64)
-    parser.add_argument('--warmup',type=int,default=300)
-    parser.add_argument('--critic-steps',type=int,default=5)
-    parser.add_argument('--batch',type=int,default=4096)
-    parser.add_argument('--eval-batch',type=int,default=65536)
-    parser.add_argument('--eval-every',type=int,default=25)
-    parser.add_argument('--x-lr',type=float,default=.0003)
-    parser.add_argument('--w-lr',type=float,default=.001)
-    parser.add_argument('--mine-lr',type=float,default=.001)
-    parser.add_argument('--prob-tol',type=float,default=.02)
-    parser.add_argument('--gap-tol',type=float,default=.001)
-    args = parser.parse_args()
-    if min(args.batch-1,args.eval_batch,args.eval_every,args.steps,args.width,args.warmup,
-           args.critic_steps,args.x_lr,args.w_lr,args.mine_lr,args.prob_tol,args.gap_tol)<=0:
-        parser.error('Require batch >= 2 and positive counts, rates and tolerances')
-    try:
-        v,g,reference = channel(args.p)
-    except ValueError as err:
-        parser.error(str(err))
-    if args.device=='auto':
-        args.device = ('cuda' if torch.cuda.is_available() else
-                       'mps' if torch.backends.mps.is_available() else 'cpu')
-    if args.device=='cpu':
-        torch.set_num_threads(1)
-    args.out.mkdir(parents=True,exist_ok=True)
-    if any(args.out.iterdir()):
-        parser.error('Choose an empty output directory')
-    result = dict(settings=dict(vars(args),out=str(args.out)), labels=LABELS, V=v.tolist(),
-                  P_good=g, reference_bit=reference, runs=[])
-    print(f"p={args.p} P(g)={g:.6f} reference={reference:.8f} device={args.device}",flush=True)
-    for size in (2,3,4):
-        for ids in combinations(range(4),size):
-            name = '-'.join(LABELS[i] for i in ids)
-            seed = args.seed + sum(2**i for i in ids)
-            run = train(args,ids,seed,args.out/name,v,g,reference)
-            result['runs'].append(run)
-            row = run['final']
-            print(f"{name} J={row['true']:.7f} I(X;Z)={row['I_XZ']:.2e} {row['status']}",flush=True)
-            (args.out/'summary.json').write_text(json.dumps(result,indent=2,allow_nan=False))
+                print(f"{METHOD} {step} J={row['true']:.7f} leakage={row['I_XZ']:.2e} "
+                      f"P(g)={row['P_good']:.6f}",flush=True)
+            if step == args.steps:
+                break
+            q,w,context = agent(True)
+            reward = estimate(t,q,w,net.channel,sample(args.batch))
+            loss = agent.objective(reward,context,step,args)
+            update(loss,actor,agent.parameters())
+    settings = dict(vars(args),out=str(args.out))
+    torch.save(dict(agent=agent.state_dict(),mine=net.mine.state_dict(),settings=settings),
+               args.out/'last.pt')
+    feasible = [r for r in rows if r['constraint']<=1e-8 and r['I_XZ']<=1e-6]
+    result = dict(method=METHOD,settings=settings,reference=ref,target_good=g,final=rows[-1],
+                  best_feasible=max(feasible,key=lambda r:r['true'],default=None))
+    (args.out/'summary.json').write_text(json.dumps(result,indent=2,allow_nan=False))
     from bsc_plot import render
     render(args.out)
 
 
-if __name__ == '__main__':
-    main()
+if __name__=='__main__':
+    parser=argparse.ArgumentParser()
+    parser.add_argument('--p',type=float,default=.1)
+    parser.add_argument('--out',type=Path,default=Path('results')/METHOD)
+    parser.add_argument('--device',choices=['auto','cpu','cuda','mps'],default='auto')
+    for key,value in dict(seed=42,steps=2500,width=64,batch=4096,warmup=1000,
+                          eval_every=25,eval_batch=65536,x_lr=.001,w_lr=.002,mine_lr=.001).items():
+        parser.add_argument('--'+key.replace('_','-'),type=type(value),default=value)
+    Agent.options(parser)
+    args=parser.parse_args()
+    if min(args.steps,args.width,args.batch-3,args.warmup,args.eval_every,args.eval_batch-3,
+           args.x_lr,args.w_lr,args.mine_lr)<=0:
+        parser.error('Positive sizes and rates required, batches >= 4')
+    if args.device=='auto':
+        args.device='cuda' if torch.cuda.is_available() else ('mps' if torch.backends.mps.is_available() else 'cpu')
+    args.out.mkdir(exist_ok=True,parents=True)
+    if any(args.out.iterdir()):
+        parser.error('Choose an empty --out directory')
+    run(args)
