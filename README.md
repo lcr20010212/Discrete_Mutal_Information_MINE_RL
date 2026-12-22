@@ -20,9 +20,14 @@ python bsc_plot.py --out results/bsc01
 
 ## 读图
 
-- policies.png 按最终真实差值排序，best_observed.png 比较各组已评估轮次中真实差值最好的两种策略参数（输入分布及辅助信道）。首行为白板对照。每行展示四个输入概率、两列辅助概率、真实目标和轮次。
+每次运行结束后只生成三张图。
+
+- policies.png 对照白板答案和全部输入集合的最终输入概率、辅助信道两列概率，按真实差值排序。
+- convergence.png 对比白板参考值、00-11 组的真实差值及 MINE 估计值，并展示其他组中最终真实差值最高的一组的轨迹。
+- independence.png 绘制 00-11 组的 I(X;Z) 和逐评估点所有组的最大值，单位为 bit。
+
 - 默认目标差在 ±0.001 bit 内且两种策略每项概率绝对误差不超过 0.02 时标记 reference fit 或 symmetric fit。高于参考超过容差标记 above reference。使用 --gap-tol 和 --prob-tol 调整。精确差值 delta_bit 始终记录在 CSV 和 summary.json。
-- 每组目录有训练轨迹 training.png、trace.csv 和最终权重 last.pt。图中包含采样估计、真实值、独立性、输入分布及有效概率。CSV 的 I_XZ 和 residual 在所选支撑上计算。默认每 25 步和最终步评估。最佳观测值仅保存概率，不保存该轮网络。
+- 每组目录保存 trace.csv 和最终权重 last.pt。CSV 的 I_XZ 和 residual 在所选支撑上计算。默认每 25 步和最终步评估。最佳观测值仅保存概率，不保存该轮网络。
 - 本地短程测试可用 `python bsc.py --steps 400 --warmup 120 --critic-steps 2 --batch 1024 --eval-batch 4096 --eval-every 10 --out results/bsc_p01`。正式实验建议多种 --seed、--p 分目录重复运行。
 
 ---
