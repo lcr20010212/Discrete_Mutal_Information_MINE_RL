@@ -51,7 +51,7 @@ def evaluate(model, channel, batch, bound):
     dv = ((joint * score).sum() - logsumexp(score, b=q[:, None] * (q @ channel))) / LN2
     return dict(dv_eval=dv, true_xy=mutual_information(q, channel), mine_g=mg, mine_e=me, mine=mg-me, true_g=ig, true_e=ie,
                 true=ig-ie, I_XZ=max(0., leakage), residual=residual,
-                gap_upper=bound['upper_bit'] - (ig-ie),
+                **({} if bound is None else {'gap_upper': bound['upper_bit'] - (ig-ie)}),
                 **{f'PX_{i}': v for i, v in enumerate(q)},
                 **{f'W_good_{i}': v for i, v in enumerate(w)})
 
